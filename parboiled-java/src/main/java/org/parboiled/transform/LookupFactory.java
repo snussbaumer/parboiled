@@ -28,11 +28,13 @@ import java.util.WeakHashMap;
 final class LookupFactory {
 
 	private WeakHashMap<Class<?>, Lookup> lookups = new WeakHashMap<>();
-	private Lookup trustedLookup;
 
-	LookupFactory() {
-		loadTrustedLookup();
-	}
+	// Lazily initialized: the trusted lookup relies on sun.misc.Unsafe, whose methods are
+	// terminally deprecated and print a JVM warning as soon as they are invoked. We only pay
+	// that cost (and only risk that warning) for host classes that do not provide their own
+	// `lookup()` opt-out method (see #lookupFor). Most callers never need it at all.
+	private Lookup trustedLookup;
+	private boolean trustedLookupLoaded;
 
 	/**
 	 * Tries to load a trusted {@link Lookup} instance.
@@ -42,23 +44,27 @@ final class LookupFactory {
 	 * of Google Guice.
 	 * </p>
 	 */
-	private void loadTrustedLookup() {
-		try {
-			Class<?> unsafeType = Class.forName("sun.misc.Unsafe");
-			Field theUnsafeField = unsafeType.getDeclaredField("theUnsafe");
-			theUnsafeField.setAccessible(true);
-			Object unsafeInstance = theUnsafeField.get(null);
-			Field trustedLookupField = Lookup.class.getDeclaredField("IMPL_LOOKUP");
-			Method baseMethod = unsafeType.getMethod("staticFieldBase", Field.class);
-			Object trustedLookupBase = baseMethod.invoke(unsafeInstance, trustedLookupField);
-			Method offsetMethod = unsafeType.getMethod("staticFieldOffset", Field.class);
-			Object trustedLookupOffset = offsetMethod.invoke(unsafeInstance, trustedLookupField);
-			Method getObjectMethod = unsafeType.getMethod("getObject", Object.class, long.class);
-			this.trustedLookup =
-					(Lookup) getObjectMethod.invoke(unsafeInstance, trustedLookupBase, trustedLookupOffset);
-		} catch (Exception e) {
-			// Unsafe and trusted lookup is not available
+	private Lookup loadTrustedLookup() {
+		if (!trustedLookupLoaded) {
+			trustedLookupLoaded = true;
+			try {
+				Class<?> unsafeType = Class.forName("sun.misc.Unsafe");
+				Field theUnsafeField = unsafeType.getDeclaredField("theUnsafe");
+				theUnsafeField.setAccessible(true);
+				Object unsafeInstance = theUnsafeField.get(null);
+				Field trustedLookupField = Lookup.class.getDeclaredField("IMPL_LOOKUP");
+				Method baseMethod = unsafeType.getMethod("staticFieldBase", Field.class);
+				Object trustedLookupBase = baseMethod.invoke(unsafeInstance, trustedLookupField);
+				Method offsetMethod = unsafeType.getMethod("staticFieldOffset", Field.class);
+				Object trustedLookupOffset = offsetMethod.invoke(unsafeInstance, trustedLookupField);
+				Method getObjectMethod = unsafeType.getMethod("getObject", Object.class, long.class);
+				this.trustedLookup =
+						(Lookup) getObjectMethod.invoke(unsafeInstance, trustedLookupBase, trustedLookupOffset);
+			} catch (Exception e) {
+				// Unsafe and trusted lookup is not available
+			}
 		}
+		return trustedLookup;
 	}
 
 	/**
@@ -73,8 +79,10 @@ final class LookupFactory {
 	 * </code>
 	 * </p>
 	 * <p>
-	 * If this fails then it tries to use a trusted lookup
-	 * instance created via sun.misc.Unsafe.
+	 * If this fails then it tries to use a trusted lookup instance created via
+	 * sun.misc.Unsafe. This trusted lookup is loaded lazily, on first use, so that
+	 * host classes providing their own {@code lookup()} method never trigger the
+	 * (terminally deprecated) {@code sun.misc.Unsafe} code path.
 	 * </p>
 	 *
 	 * @param hostClass The target class of the lookup instance
@@ -91,9 +99,12 @@ final class LookupFactory {
 				// failed to use lookup() method
 			}
 
-			if (lookup == null && trustedLookup != null) {
-				// use trusted lookup instance if available
-				lookup = trustedLookup.in(hostClass);
+			if (lookup == null) {
+				Lookup trustedLookup = loadTrustedLookup();
+				if (trustedLookup != null) {
+					// use trusted lookup instance if available
+					lookup = trustedLookup.in(hostClass);
+				}
 			}
 
 			if (lookup != null) {
